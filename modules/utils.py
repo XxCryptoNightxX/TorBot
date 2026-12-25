@@ -10,60 +10,70 @@ import requests
 
 # ALGORITHM UTILITY FUNCTIONS
 
-def process_data(data_queue, data_stack, process, *args):
-    """
-    Processes tasks using by grabbing threads from queue
+_STOP = object()
+MAX_WORKERS = 32
 
-    Args:
-       data_queue (queue.Queue): contains tasks in FIFO data structure
-       data_processor (function): function to be executed on task and args
-       data_args (tuple): contains arguments for tasks
-    Returns:
-        None
-    """
+
+class WorkerPoolError(RuntimeError):
+    """Tasks failed, after all submitted work and thread cleanup completed."""
+    def __init__(self, failures):
+        self.failures = tuple(failures)
+        super().__init__('{} worker task(s) failed; remaining tasks were processed'.format(len(failures)))
+
+
+def process_data(data_queue, data_stack, process, *args, failures=None):
+    """Drain the queue; each get has a matching task_done, even on failure."""
     while True:
         data = data_queue.get()
-        if isinstance(data, list):
-            for single_inst in data:
-                if args:
-                    result = process(single_inst, args)
-                else:
-                    result = process(single_inst)
-        elif args:
-            result = process(data, args)
-        else:
-            result = process(data)
+        try:
+            if data is _STOP:
+                return
+            for item in data if isinstance(data, list) else [data]:
+                try:
+                    # Preserve the existing callback's optional tuple argument.
+                    result = process(item, args) if args else process(item)
+                    if result:
+                        data_stack.append(result)
+                except BaseException as error:
+                    if failures is not None:
+                        failures.append(error)
+        finally:
+            data_queue.task_done()
 
-        if result:
-            data_stack.append(result)
-        data_queue.task_done()
 
+def multi_thread(data, data_function, *args, max_workers=8):
+    """Process finite input with 1..32 workers; drain before reporting failures.
 
-def multi_thread(data, data_function, *args):
+    Callbacks must return (and bound their own I/O); Python threads cannot cancel
+    an indefinitely blocked callback. Results retain the prior unordered format.
     """
-    Start threads with function to process data and arguments then process the data
-    in FIFO order.
-
-    Args:
-        data (list): lists of values that you'd like to operate on
-        data_function (function): function that you would like to use for processsing
-        args (tuple): arguments for function
-    Returns:
-        None
-    """
-    data_queue = Queue(len(data)*2)
-    ret_stack = list()
-    for _ in data:
-        data_args = (data_queue, ret_stack, data_function, *args)
-        thd = Thread(target=process_data, args=data_args)
-        thd.daemon = True
-        thd.start()
-
-    for obj in data:
-        data_queue.put(obj)
-
-    data_queue.join()
-    return ret_stack
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or not 1 <= max_workers <= MAX_WORKERS:
+        raise ValueError('max_workers must be an integer between 1 and 32')
+    items = list(data)
+    if not items:
+        return []
+    count = min(max_workers, len(items))
+    data_queue = Queue(count * 2)
+    results, failures = [], []
+    workers = [Thread(target=process_data, args=(data_queue, results, data_function, *args),
+                      kwargs={'failures': failures}, name='TorBot-worker-{}'.format(i), daemon=True)
+               for i in range(count)]
+    started = []
+    try:
+        for worker in workers:
+            worker.start()
+            started.append(worker)
+        for item in items:
+            data_queue.put(item)
+    finally:
+        for worker in started:
+            data_queue.put(_STOP)
+        data_queue.join()
+        for worker in started:
+            worker.join()
+    if failures:
+        raise WorkerPoolError(failures)
+    return results
 
 
 # Networking functions
